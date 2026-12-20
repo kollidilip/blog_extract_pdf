@@ -1,0 +1,470 @@
+"""
+appendix3_combined_pdf.py
+
+Reads 3A_all_topics_dilip_plan.xlsx (sheet 'All Topics'),
+extracts the ACTUAL hyperlink URLs from Excel cells (not the
+displayed text), visits every blog link, extracts date + post
+content (including REAL tables), and produces ONE combined PDF:
+
+  * Cover page
+  * Clickable Table of Contents (classification + post -> page no.)
+  * Section divider page per Classification
+  * Every post: title, date, clickable link, body text, real tables
+  * Running header (classification name) + footer page numbers
+  * PDF bookmarks (sidebar outline) for navigation
+"""
+
+import os
+import re
+import time
+
+import pandas as pd
+import openpyxl
+import requests
+from bs4 import BeautifulSoup, NavigableString, Tag
+
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.units import mm
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.enums import TA_LEFT, TA_CENTER
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer, PageBreak,
+    Table, TableStyle, KeepTogether, CondPageBreak,
+)
+from reportlab.platypus.tableofcontents import TableOfContents
+
+# ---------------- CONFIG ----------------
+EXCEL_FILE = "3A_all_topics_dilip_plan.xlsx"
+SHEET_NAME = "All Topics"
+OUTPUT_PDF = "Appendix3Exam_All_Classifications.pdf"
+INCLUDE_OUT_OF_TOPIC = False
+REQUEST_DELAY = 1.0
+TIMEOUT = 30
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/122.0 Safari/537.36"
+    )
+}
+# ----------------------------------------
+
+
+# ---------- 1. Excel loader that resolves hyperlinks ----------
+def load_excel_with_hyperlinks(path, sheet_name, link_col_header="Link"):
+    """
+    Reads the sheet with pandas (for data) AND with openpyxl (for the
+    cell-level hyperlink objects). Returns a DataFrame where the link
+    column contains the ACTUAL URL, falling back to displayed text if
+    no hyperlink object exists.
+    """
+    df = pd.read_excel(path, sheet_name=sheet_name)
+    df.columns = [str(c).strip() for c in df.columns]
+
+    wb = openpyxl.load_workbook(path, data_only=True)
+    ws = wb[sheet_name]
+
+    # Locate header row (row 1) and Link column index
+    header_row = 1
+    link_col_idx = None
+    for cell in ws[header_row]:
+        if cell.value and str(cell.value).strip() == link_col_header:
+            link_col_idx = cell.column  # 1-based
+            break
+    if link_col_idx is None:
+        wb.close()
+        raise ValueError(
+            f"Column '{link_col_header}' not found in sheet '{sheet_name}'"
+        )
+
+    # Build {excel_row_number: hyperlink_url}
+    url_by_row = {}
+    for row in range(header_row + 1, ws.max_row + 1):
+        cell = ws.cell(row=row, column=link_col_idx)
+        hl = cell.hyperlink
+        if hl is not None and hl.target:
+            url_by_row[row] = hl.target
+        elif isinstance(cell.value, str) and cell.value.startswith("http"):
+            url_by_row[row] = cell.value.strip()
+        else:
+            url_by_row[row] = None
+
+    # pandas index 0 == excel row (header_row + 1) == row 2
+    df["_excel_row"] = df.index + header_row + 1
+    df["_hyperlink"] = df["_excel_row"].map(url_by_row)
+
+    # Keep original displayed text for reference; replace Link with URL
+    df["_link_text"] = df[link_col_header]
+    df[link_col_header] = df["_hyperlink"].fillna(df["_link_text"])
+
+    wb.close()
+    return df
+
+
+# ---------- 2. Styles ----------
+styles = getSampleStyleSheet()
+
+title_style = ParagraphStyle(
+    "PostTitle", parent=styles["Heading2"],
+    fontSize=12.5, leading=15, spaceBefore=8, spaceAfter=4,
+    textColor=colors.HexColor("#1F3864"), alignment=TA_LEFT,
+)
+meta_style = ParagraphStyle(
+    "PostMeta", parent=styles["Normal"],
+    fontSize=8, leading=10, textColor=colors.HexColor("#555555"),
+    spaceAfter=6,
+)
+body_style = ParagraphStyle(
+    "PostBody", parent=styles["Normal"],
+    fontSize=9, leading=12, spaceAfter=2,
+)
+divider_style = ParagraphStyle(
+    "DividerTitle", parent=styles["Heading1"],
+    fontSize=26, leading=32, alignment=TA_CENTER,
+    textColor=colors.white,
+)
+divider_sub = ParagraphStyle(
+    "DividerSub", parent=styles["Normal"],
+    fontSize=12, leading=16, alignment=TA_CENTER,
+    textColor=colors.HexColor("#DDDDDD"),
+)
+cell_style = ParagraphStyle(
+    "Cell", parent=styles["Normal"],
+    fontSize=7.5, leading=9.5,
+)
+cell_header_style = ParagraphStyle(
+    "CellHeader", parent=styles["Normal"],
+    fontSize=7.5, leading=9.5, textColor=colors.white,
+    fontName="Helvetica-Bold",
+)
+
+
+def safe(text):
+    """Escape for ReportLab Paragraph."""
+    return (str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+# ---------- 3. HTML -> flowables (with real tables) ----------
+def html_to_flowables(container, page_width):
+    """
+    Walk the parsed post-body and return a list of flowables:
+      * Paragraphs for text
+      * Table objects for <table> elements
+    """
+    flowables = []
+
+    def add_para(text):
+        text = text.strip()
+        if text:
+            flowables.append(Paragraph(safe(text), body_style))
+
+    def walk(node):
+        for child in node.children:
+            if isinstance(child, NavigableString):
+                txt = str(child).strip()
+                if txt:
+                    add_para(txt)
+                continue
+
+            if not isinstance(child, Tag):
+                continue
+
+            name = child.name.lower()
+
+            if name == "table":
+                tbl = build_table(child, page_width)
+                if tbl is not None:
+                    flowables.append(Spacer(1, 3))
+                    flowables.append(tbl)
+                    flowables.append(Spacer(1, 5))
+            elif name == "br":
+                flowables.append(Spacer(1, 3))
+            elif name in ("p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote"):
+                txt = child.get_text(" ", strip=True)
+                if txt:
+                    add_para(txt)
+            elif name in ("ul", "ol", "div"):
+                walk(child)
+            elif name == "pre":
+                txt = child.get_text()
+                if txt.strip():
+                    flowables.append(Paragraph(
+                        "<font name='Courier' size='7.5'>"
+                        + safe(txt).replace("\n", "<br/>")
+                        + "</font>",
+                        body_style))
+            else:
+                walk(child)
+
+    walk(container)
+    return flowables
+
+
+def build_table(table_tag, page_width):
+    """
+    Convert a BeautifulSoup <table> into a ReportLab Table.
+    """
+    rows = []
+    for tr in table_tag.find_all("tr"):
+        cells = tr.find_all(["th", "td"])
+        row = []
+        for c in cells:
+            txt = c.get_text(" ", strip=True)
+            row.append(Paragraph(safe(txt) if txt else "", cell_style))
+        if row:
+            rows.append(row)
+
+    if not rows:
+        return None
+
+    ncols = max(len(r) for r in rows)
+    for r in rows:
+        while len(r) < ncols:
+            r.append(Paragraph("", cell_style))
+
+    col_w = page_width / ncols
+    tbl = Table(rows, colWidths=[col_w] * ncols, repeatRows=1)
+
+    style = [
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#999999")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 2),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+    ]
+
+    first_tr = table_tag.find("tr")
+    first_row_th = first_tr.find_all("th") if first_tr else []
+    if first_row_th:
+        style.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3864")))
+        style.append(("TEXTCOLOR", (0, 0), (-1, 0), colors.white))
+        rows[0] = [Paragraph(
+            safe(c.get_text(" ", strip=True)), cell_header_style
+        ) for c in first_row_th]
+
+    style.append(("ROWBACKGROUNDS", (0, 1 if first_row_th else 0),
+                  (-1, -1), [colors.white, colors.HexColor("#F2F2F2")]))
+    tbl.setStyle(TableStyle(style))
+    return tbl
+
+
+# ---------- 4. Fetch & parse ----------
+def fetch_post(url, page_width):
+    """
+    Returns dict: {date, flowables}
+    """
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        r.raise_for_status()
+    except Exception as e:
+        return {
+            "date": "",
+            "flowables": [Paragraph(f"[FETCH ERROR] {safe(e)}", body_style)],
+        }
+
+    soup = BeautifulSoup(r.text, "lxml")
+
+    # Date
+    date_str = ""
+    dt = soup.find(class_="date-header")
+    if dt:
+        date_str = dt.get_text(" ", strip=True)
+    else:
+        meta = soup.find("meta", attrs={"property": "article:published_time"})
+        if meta and meta.get("content"):
+            date_str = meta["content"][:10]
+
+    # Post body
+    body = (soup.find(class_="post-body")
+            or soup.find("div", class_="entry-content"))
+    if not body:
+        return {
+            "date": date_str,
+            "flowables": [Paragraph("[NO POST BODY FOUND]", body_style)],
+        }
+
+    for bad in body.find_all(["script", "style"]):
+        bad.decompose()
+
+    flowables = html_to_flowables(body, page_width)
+    return {"date": date_str, "flowables": flowables}
+
+
+# ---------- 5. Combined document with TOC + bookmarks ----------
+class CombinedDoc(SimpleDocTemplate):
+    """
+    SimpleDocTemplate subclass that hooks into afterFlowable
+    so TableOfContents gets page numbers and the sidebar outline
+    is populated.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._current_class = ""
+
+    def afterFlowable(self, flowable):
+        if isinstance(flowable, Paragraph):
+            style_name = flowable.style.name
+            if style_name == "DividerTitle":
+                text = flowable.getPlainText()
+                key = f"cls-{text}"
+                self.canv.bookmarkPage(key)
+                self.canv.addOutlineEntry(text, key, level=0, closed=False)
+                self.notify("TOCEntry", (0, text, self.page, key))
+                self._current_class = text
+            elif style_name == "PostTitle":
+                text = flowable.getPlainText()
+                key = f"post-{self.page}-{abs(hash(text)) % 100000}"
+                self.canv.bookmarkPage(key)
+                self.canv.addOutlineEntry(text, key, level=1, closed=True)
+                self.notify("TOCEntry", (1, text, self.page, key))
+
+    def _header_footer(self, canv, doc):
+        canv.saveState()
+        # Footer page number
+        canv.setFont("Helvetica", 8)
+        canv.setFillColor(colors.HexColor("#555555"))
+        canv.drawCentredString(A4[0] / 2, 10 * mm, f"Page {doc.page}")
+        # Running header
+        if self._current_class:
+            canv.drawString(15 * mm, A4[1] - 12 * mm, self._current_class)
+            canv.setStrokeColor(colors.HexColor("#CCCCCC"))
+            canv.line(15 * mm, A4[1] - 13 * mm,
+                      A4[0] - 15 * mm, A4[1] - 13 * mm)
+        canv.restoreState()
+
+
+def build_page_callback(doc):
+    def on_page(canv, d):
+        doc._header_footer(canv, d)
+    return on_page
+
+
+# ---------- 6. Main ----------
+def main():
+    # Load with hyperlink resolution
+    df = load_excel_with_hyperlinks(EXCEL_FILE, SHEET_NAME, "Link")
+
+    COL_CLASS = "Classification"
+    COL_TITLE = "Topic name (post title)"
+    COL_LINK  = "Link"
+
+    # Keep only rows whose resolved link starts with http
+    df = df[df[COL_LINK].astype(str).str.startswith("http")].copy()
+
+    if not INCLUDE_OUT_OF_TOPIC:
+        df = df[df[COL_CLASS].str.strip().str.lower() != "out of topic"]
+
+    groups = {}
+    for _, row in df.iterrows():
+        cls = str(row[COL_CLASS]).strip() or "Unclassified"
+        groups.setdefault(cls, []).append(row)
+
+    print(f"[INFO] Classifications: {list(groups.keys())}")
+    print(f"[INFO] Total posts    : {len(df)}")
+
+    page_w = A4[0] - 30 * mm  # 15mm margins each side
+    story = []
+
+    # --- Cover ---
+    story.append(Spacer(1, 40 * mm))
+    story.append(Paragraph(
+        "Appendix3Exam Blog Posts",
+        ParagraphStyle("Cover", parent=styles["Title"],
+                       fontSize=24, alignment=TA_CENTER)))
+    story.append(Spacer(1, 6))
+    story.append(Paragraph(
+        "Classification-wise Combined Compilation",
+        ParagraphStyle("CoverSub", parent=styles["Normal"],
+                       fontSize=13, alignment=TA_CENTER,
+                       textColor=colors.HexColor("#555555"))))
+    story.append(Spacer(1, 20))
+    story.append(Paragraph(
+        f"Generated on {pd.Timestamp.now():%d-%b-%Y}",
+        ParagraphStyle("CoverMeta", parent=styles["Normal"],
+                       fontSize=9, alignment=TA_CENTER,
+                       textColor=colors.HexColor("#777777"))))
+    story.append(PageBreak())
+
+    # --- Table of Contents ---
+    toc = TableOfContents()
+    toc.levelStyles = [
+        ParagraphStyle("TOCLevel0", parent=styles["Normal"],
+                       fontSize=11, leading=16,
+                       fontName="Helvetica-Bold",
+                       leftIndent=6, firstLineIndent=0,
+                       spaceBefore=4),
+        ParagraphStyle("TOCLevel1", parent=styles["Normal"],
+                       fontSize=8.5, leading=12,
+                       leftIndent=20, firstLineIndent=0),
+    ]
+    toc.dotsMinLevel = 0
+    story.append(Paragraph("Table of Contents",
+                 ParagraphStyle("TOCTitle", parent=styles["Title"],
+                                fontSize=20, alignment=TA_LEFT)))
+    story.append(Spacer(1, 10))
+    story.append(toc)
+
+    # --- Sections ---
+    for cls, rows in groups.items():
+        # Section divider page – coloured band + title
+        story.append(PageBreak())
+        band = Table([[""]],
+                     colWidths=[page_w],
+                     rowHeights=[70 * mm])
+        band.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#1F3864")),
+        ]))
+        story.append(Spacer(1, 30 * mm))
+        story.append(band)
+        story.append(Spacer(1, -60 * mm))  # overlay title on band
+        story.append(Paragraph(safe(cls), divider_style))
+        story.append(Spacer(1, 4))
+        story.append(Paragraph(f"{len(rows)} posts", divider_sub))
+        story.append(Spacer(1, 60 * mm))
+        story.append(PageBreak())
+
+        # Posts in this section
+        for i, row in enumerate(rows, 1):
+            url = str(row[COL_LINK]).strip()
+            title = str(row[COL_TITLE]).strip()
+            print(f"[{cls}] {i}/{len(rows)}  {title}")
+
+            data = fetch_post(url, page_w)
+
+            post_head = [
+                Paragraph(f"{i}. {safe(title)}", title_style),
+                Paragraph(
+                    f"<b>Date:</b> {safe(data['date']) or 'N/A'} &nbsp;&nbsp;"
+                    f"<b>Link:</b> <link href='{safe(url)}' color='#1F3864'>"
+                    f"{safe(url)}</link>",
+                    meta_style),
+            ]
+
+            # Keep title + meta together; body follows
+            story.append(KeepTogether(post_head))
+            story.extend(data["flowables"])
+            story.append(Spacer(1, 8))
+            story.append(CondPageBreak(30 * mm))
+
+            time.sleep(REQUEST_DELAY)
+
+    # Build (two passes for TOC page numbers)
+    doc = CombinedDoc(
+        OUTPUT_PDF, pagesize=A4,
+        leftMargin=15 * mm, rightMargin=15 * mm,
+        topMargin=18 * mm, bottomMargin=15 * mm,
+        title="Appendix3Exam – Classification-wise Blog Compilation",
+        author="Appendix3Exam",
+    )
+    cb = build_page_callback(doc)
+    doc.multiBuild(story, onFirstPage=cb, onLaterPages=cb)
+    print(f"\n[DONE] {OUTPUT_PDF}")
+
+
+if __name__ == "__main__":
+    main()
